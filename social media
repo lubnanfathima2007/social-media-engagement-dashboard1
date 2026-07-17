@@ -1,0 +1,246 @@
+"""
+Social Media Engagement Dashboard
+===================================
+Tracks and analyzes content engagement metrics (likes, comments, shares,
+impressions) from YouTube and Instagram using official APIs, then exports
+clean data for Power BI / Tableau and generates posting-time recommendations.
+
+IMPORTANT: Uses the OFFICIAL YouTube Data API and Instagram Graph API only.
+Scraping violates their Terms of Service and can get accounts banned.
+"""
+
+import os
+import json
+import requests
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+sns.set_theme(style="whitegrid")
+
+YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
+YOUTUBE_CHANNEL_ID = os.getenv("YOUTUBE_CHANNEL_ID", "")
+IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "")
+IG_BUSINESS_ACCOUNT_ID = os.getenv("IG_BUSINESS_ACCOUNT_ID", "")
+
+
+def fetch_youtube_videos(api_key, channel_id, max_results=50):
+    base = "https://www.googleapis.com/youtube/v3"
+    ch_resp = requests.get(f"{base}/channels", params={
+        "part": "contentDetails", "id": channel_id, "key": api_key
+    }).json()
+    uploads_playlist = ch_resp["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
+
+    video_ids, next_page = [], None
+    while len(video_ids) < max_results:
+        pl_resp = requests.get(f"{base}/playlistItems", params={
+            "part": "contentDetails", "playlistId": uploads_playlist,
+            "maxResults": 50, "pageToken": next_page, "key": api_key
+        }).json()
+        video_ids += [item["contentDetails"]["videoId"] for item in pl_resp.get("items", [])]
+        next_page = pl_resp.get("nextPageToken")
+        if not next_page:
+            break
+
+    records = []
+    for i in range(0, len(video_ids), 50):
+        batch = ",".join(video_ids[i:i + 50])
+        stats_resp = requests.get(f"{base}/videos", params={
+            "part": "statistics,snippet", "id": batch, "key": api_key
+        }).json()
+        for item in stats_resp.get("items", []):
+            stats = item["statistics"]
+            snippet = item["snippet"]
+            records.append({
+                "platform": "YouTube",
+                "content_id": item["id"],
+                "title": snippet.get("title"),
+                "published_at": snippet.get("publishedAt"),
+                "likes": int(stats.get("likeCount", 0)),
+                "comments": int(stats.get("commentCount", 0)),
+                "views": int(stats.get("viewCount", 0)),
+                "shares": np.nan,
+            })
+    return pd.DataFrame(records)
+
+
+def fetch_instagram_media(access_token, ig_user_id, limit=50):
+    base = "https://graph.facebook.com/v19.0"
+    fields = "id,caption,media_type,timestamp,like_count,comments_count,permalink"
+
+    resp = requests.get(f"{base}/{ig_user_id}/media", params={
+        "fields": fields, "limit": limit, "access_token": access_token
+    }).json()
+
+    records = []
+    for item in resp.get("data", []):
+        insights = _fetch_ig_insights(base, item["id"], access_token, item.get("media_type"))
+        records.append({
+            "platform": "Instagram",
+            "content_id": item["id"],
+            "title": (item.get("caption") or "")[:80],
+            "published_at": item.get("timestamp"),
+            "likes": item.get("like_count", 0),
+            "comments": item.get("comments_count", 0),
+            "views": insights.get("impressions", np.nan),
+            "shares": insights.get("shares", np.nan),
+        })
+    return pd.DataFrame(records)
+
+
+def _fetch_ig_insights(base, media_id, token, media_type):
+    metric_map = {
+        "IMAGE": "impressions,reach,saved",
+        "VIDEO": "impressions,reach,saved,video_views",
+        "CAROUSEL_ALBUM": "impressions,reach,saved",
+        "REELS": "plays,reach,saved,shares",
+    }
+    metrics = metric_map.get(media_type, "impressions,reach,saved")
+    try:
+        r = requests.get(f"{base}/{media_id}/insights", params={
+            "metric": metrics, "access_token": token
+        }).json()
+        return {d["name"]: d["values"][0]["value"] for d in r.get("data", [])}
+    except Exception:
+        return {}
+
+
+def generate_sample_data(n=300, seed=42):
+    """Synthetic engagement dataset for demoing the pipeline without live API keys."""
+    rng = np.random.default_rng(seed)
+    platforms = rng.choice(["Instagram", "YouTube"], size=n, p=[0.6, 0.4])
+    content_types = rng.choice(["Reel/Short", "Image Post", "Carousel", "Long-form Video"], size=n)
+
+    start = pd.Timestamp("2025-01-01")
+    published_at = start + pd.to_timedelta(rng.integers(0, 300, size=n), unit="D") \
+                          + pd.to_timedelta(rng.integers(0, 24, size=n), unit="h")
+
+    base_views = rng.lognormal(mean=8, sigma=1.2, size=n).astype(int)
+    likes = (base_views * rng.uniform(0.02, 0.12, size=n)).astype(int)
+    comments = (likes * rng.uniform(0.01, 0.08, size=n)).astype(int)
+    shares = (likes * rng.uniform(0.005, 0.05, size=n)).astype(int)
+
+    return pd.DataFrame({
+        "platform": platforms,
+        "content_id": [f"post_{i}" for i in range(n)],
+        "title": [f"Sample post {i}" for i in range(n)],
+        "content_type": content_types,
+        "published_at": published_at,
+        "views": base_views,
+        "likes": likes,
+        "comments": comments,
+        "shares": shares,
+    })
+
+
+def enrich_engagement_metrics(df):
+    df = df.copy()
+    df["published_at"] = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
+    df["day_of_week"] = df["published_at"].dt.day_name()
+    df["hour_of_day"] = df["published_at"].dt.hour
+    df["month"] = df["published_at"].dt.to_period("M").astype(str)
+
+    df["views"] = df["views"].replace(0, np.nan)
+    df["engagement_rate"] = (
+        (df["likes"].fillna(0) + df["comments"].fillna(0) + df["shares"].fillna(0))
+        / df["views"]
+    ) * 100
+    df["total_engagement"] = df[["likes", "comments", "shares"]].fillna(0).sum(axis=1)
+    return df
+
+
+def summarize_engagement(df):
+    print("\n=== Overall Engagement Summary ===")
+    print(df.groupby("platform")[["likes", "comments", "shares", "views", "engagement_rate"]]
+            .mean().round(2))
+
+    if "content_type" in df.columns:
+        print("\n=== Engagement Rate by Content Type ===")
+        print(df.groupby("content_type")["engagement_rate"].mean().sort_values(ascending=False).round(2))
+
+    print("\n=== Top 5 Posts by Engagement Rate ===")
+    print(df.sort_values("engagement_rate", ascending=False)
+            [["platform", "title", "engagement_rate", "total_engagement"]].head(5))
+
+
+def recommend_posting_strategy(df):
+    day_perf = df.groupby("day_of_week")["engagement_rate"].mean().sort_values(ascending=False)
+    hour_perf = df.groupby("hour_of_day")["engagement_rate"].mean().sort_values(ascending=False)
+
+    print("\n=== 📅 Best Days to Post ===")
+    print(day_perf.round(2))
+    print("\n=== ⏰ Best Hours to Post ===")
+    print(hour_perf.round(2))
+
+    recommendations = {
+        "best_days": day_perf.head(3).index.tolist(),
+        "best_hours": hour_perf.head(3).index.tolist(),
+    }
+    if "content_type" in df.columns:
+        best_content = df.groupby("content_type")["engagement_rate"].mean().idxmax()
+        recommendations["best_content_type"] = best_content
+        print(f"\n📌 Highest-performing content type: {best_content}")
+
+    print(f"\n📌 Recommended posting days: {recommendations['best_days']}")
+    print(f"📌 Recommended posting hours: {recommendations['best_hours']}")
+
+    with open("posting_recommendations.json", "w") as f:
+        json.dump(recommendations, f, indent=2, default=str)
+    return recommendations
+
+
+def plot_overview(df, outdir="."):
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+    day_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    sns.barplot(data=df, x="day_of_week", y="engagement_rate", order=day_order,
+                hue="day_of_week", legend=False,
+                ax=axes[0, 0], estimator=np.mean, errorbar=None, palette="viridis")
+    axes[0, 0].set_title("Avg Engagement Rate by Day")
+    axes[0, 0].tick_params(axis="x", rotation=45)
+
+    sns.lineplot(data=df, x="hour_of_day", y="engagement_rate", estimator=np.mean,
+                 errorbar=None, ax=axes[0, 1], marker="o", color="#E45756")
+    axes[0, 1].set_title("Avg Engagement Rate by Hour of Day")
+
+    if "content_type" in df.columns:
+        sns.boxplot(data=df, x="content_type", y="engagement_rate", hue="content_type",
+                    legend=False, ax=axes[1, 0], palette="Set2")
+        axes[1, 0].set_title("Engagement Rate Distribution by Content Type")
+        axes[1, 0].tick_params(axis="x", rotation=20)
+
+    sns.scatterplot(data=df, x="views", y="total_engagement", hue="platform", ax=axes[1, 1], alpha=0.7)
+    axes[1, 1].set_title("Views vs Total Engagement")
+    axes[1, 1].set_xscale("log")
+
+    plt.tight_layout()
+    plt.savefig(f"{outdir}/engagement_overview.png", dpi=150)
+    print(f"\nSaved exploratory charts to {outdir}/engagement_overview.png")
+
+
+def export_for_bi(df, out_path="engagement_data.csv"):
+    export_cols = ["platform", "content_id", "title", "content_type", "published_at",
+                   "day_of_week", "hour_of_day", "month", "views", "likes",
+                   "comments", "shares", "total_engagement", "engagement_rate"]
+    export_cols = [c for c in export_cols if c in df.columns]
+    df[export_cols].to_csv(out_path, index=False)
+    print(f"Exported {len(df)} rows to {out_path} for Power BI / Tableau import")
+
+
+if __name__ == "__main__":
+    frames = []
+    if YOUTUBE_API_KEY and YOUTUBE_CHANNEL_ID:
+        frames.append(fetch_youtube_videos(YOUTUBE_API_KEY, YOUTUBE_CHANNEL_ID))
+    if IG_ACCESS_TOKEN and IG_BUSINESS_ACCOUNT_ID:
+        frames.append(fetch_instagram_media(IG_ACCESS_TOKEN, IG_BUSINESS_ACCOUNT_ID))
+
+    raw_df = pd.concat(frames, ignore_index=True) if frames else generate_sample_data()
+
+    df = enrich_engagement_metrics(raw_df)
+    summarize_engagement(df)
+    recommend_posting_strategy(df)
+    plot_overview(df)
+    export_for_bi(df)
+
+    print("\nPipeline complete. engagement_data.csv ready for Power BI / Tableau.")
